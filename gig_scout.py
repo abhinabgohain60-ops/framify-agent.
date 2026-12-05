@@ -7,12 +7,17 @@ import threading
 import urllib.request
 import urllib.error
 import urllib.parse
+from datetime import datetime, timezone
 from xml.etree import ElementTree as ET
 
 logger = logging.getLogger("gig_scout")
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
-GROQ_MODEL = "llama-3.3-70b-versatile"
+GROQ_MODELS = [
+    "openai/gpt-oss-120b",
+    "qwen/qwen3-32b",
+    "llama-3.3-70b-versatile",
+]
 
 REDDIT_UA = "web:scalefinity-gig-scout:v1.0 (by /u/scalefinity_scout)"
 REDDIT_ACCEPT = "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8"
@@ -30,6 +35,7 @@ SUBREDDITS = [
     "HungryArtists",
 ]
 
+SEEN_FILE = "/tmp/gig_scout_seen.json"
 _seen_cache = set()
 _seen_lock = threading.Lock()
 
@@ -38,66 +44,78 @@ def _env(key, default=None):
     return os.environ.get(key, default)
 
 
-def _supabase_headers():
-    key = _env("SUPABASE_KEY")
-    return {
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        "Content-Type": "application/json",
-        "Prefer": "return=minimal",
-    }
+def _load_seen():
+    global _seen_cache
+    try:
+        with open(SEEN_FILE) as f:
+            _seen_cache = set(json.load(f))
+    except Exception:
+        _seen_cache = set()
+
+
+def _save_seen():
+    try:
+        with open(SEEN_FILE, "w") as f:
+            json.dump(list(_seen_cache), f)
+    except Exception as e:
+        logger.warning("save_seen failed: %s", e)
+
+
+_load_seen()
 
 
 def _supabase_available():
     return bool(_env("SUPABASE_URL") and _env("SUPABASE_KEY"))
 
 
-def _mark_seen_supabase(guid, link):
+def _supabase_headers():
+    key = _env("SUPABASE_KEY")
+    return {"apikey": key, "Authorization": f"Bearer {key}",
+            "Content-Type": "application/json", "Prefer": "return=minimal"}
+
+
+def _is_seen_supabase(key):
     if not _supabase_available():
         return False
     try:
-        url = _env("SUPABASE_URL").rstrip("/") + "/rest/v1/seen_reddit_gigs"
-        payload = json.dumps({"guid": guid, "link": link}).encode()
-        req = urllib.request.Request(url, data=payload, headers=_supabase_headers(), method="POST")
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return resp.status in (200, 201, 204)
-    except Exception as e:
-        logger.warning("Supabase mark_seen failed: %s", e)
-        return False
-
-
-def _is_seen_supabase(guid, link):
-    if not _supabase_available():
-        return False
-    try:
-        q = urllib.parse.urlencode({"guid": f"eq.{guid}", "select": "guid", "limit": "1"})
+        q = urllib.parse.urlencode({"guid": f"eq.{key}", "select": "guid", "limit": "1"})
         url = _env("SUPABASE_URL").rstrip("/") + "/rest/v1/seen_reddit_gigs?" + q
         req = urllib.request.Request(url, headers=_supabase_headers(), method="GET")
         with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode())
-            return bool(data)
-    except Exception as e:
-        logger.warning("Supabase is_seen failed: %s", e)
+            return bool(json.loads(resp.read().decode()))
+    except Exception:
         return False
 
 
-def _is_seen(guid, link):
-    key = guid or link
+def _mark_seen_supabase(key):
+    if not _supabase_available():
+        return
+    try:
+        url = _env("SUPABASE_URL").rstrip("/") + "/rest/v1/seen_reddit_gigs"
+        payload = json.dumps({"guid": key, "link": key}).encode()
+        req = urllib.request.Request(url, data=payload, headers=_supabase_headers(), method="POST")
+        urllib.request.urlopen(req, timeout=10).read()
+    except Exception:
+        pass
+
+
+def _is_seen(key):
     with _seen_lock:
         if key in _seen_cache:
             return True
-    if _is_seen_supabase(guid, link):
+    if _is_seen_supabase(key):
         with _seen_lock:
             _seen_cache.add(key)
+        _save_seen()
         return True
     return False
 
 
-def _mark_seen(guid, link):
-    key = guid or link
+def _mark_seen(key):
     with _seen_lock:
         _seen_cache.add(key)
-    _mark_seen_supabase(guid, link)
+    _mark_seen_supabase(key)
+    _save_seen()
 
 
 def _http_get(url, accept=None):
@@ -123,15 +141,46 @@ def _parse_rss(xml_text):
         link = link_el.get("href") if link_el is not None else ""
         guid = entry.findtext("atom:id", default="", namespaces=ns) or link
         content = entry.findtext("atom:content", default="", namespaces=ns) or ""
-        posts.append({"title": title, "link": link, "guid": guid, "content": re.sub(r"<[^>]+>", " ", content)[:2000]})
+        published = entry.findtext("atom:published", default="", namespaces=ns) or entry.findtext("atom:updated", default="", namespaces=ns) or ""
+        posts.append({"title": title, "link": link, "guid": guid,
+                      "content": re.sub(r"<[^>]+>", " ", content)[:3000],
+                      "published": published})
     if not posts:
         for item in root.iter("item"):
             title = (item.findtext("title") or "").strip()
             link = (item.findtext("link") or "").strip()
             guid = (item.findtext("guid") or link).strip()
             desc = (item.findtext("description") or "").strip()
-            posts.append({"title": title, "link": link, "guid": guid, "content": re.sub(r"<[^>]+>", " ", desc)[:2000]})
+            pub = item.findtext("pubDate") or ""
+            posts.append({"title": title, "link": link, "guid": guid,
+                          "content": re.sub(r"<[^>]+>", " ", desc)[:3000],
+                          "published": pub})
     return posts
+
+
+def _parse_dt(s):
+    if not s:
+        return None
+    s = s.strip()
+    # ISO 8601
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        pass
+    # RFC 2822 (RSS pubDate)
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt
+    except Exception:
+        return None
 
 
 def _fetch_arctic_shift(sub):
@@ -146,15 +195,23 @@ def _fetch_arctic_shift(sub):
         link = ("https://www.reddit.com" + permalink) if permalink.startswith("/") else permalink
         guid = p.get("id") or link
         content = p.get("selftext", "") or ""
-        posts.append({"title": title, "link": link, "guid": guid, "content": content[:2000]})
+        created = p.get("created_utc")
+        if created is not None:
+            try:
+                published = datetime.fromtimestamp(float(created), tz=timezone.utc).isoformat()
+            except Exception:
+                published = ""
+        else:
+            published = ""
+        posts.append({"title": title, "link": link, "guid": guid,
+                      "content": content[:3000], "published": published,
+                      "_created_utc": created})
     return posts
 
 
 def fetch_posts():
     """Staggered per-subreddit fetch with Arctic Shift fallback. Returns (posts, source)."""
     combined = []
-    source_label = "individual subreddits"
-    # 1. Try old.reddit.com individual RSS for each subreddit (staggered 2s)
     ok_count = 0
     for i, sub in enumerate(SUBREDDITS):
         fetched = False
@@ -174,7 +231,6 @@ def fetch_posts():
             except Exception as e:
                 logger.warning("%s %s error: %s", host, sub, e)
         if not fetched:
-            # Arctic Shift fallback for this subreddit
             try:
                 posts = _fetch_arctic_shift(sub)
                 if posts:
@@ -187,7 +243,7 @@ def fetch_posts():
     if combined:
         return combined, f"staggered rss+arctic ({ok_count}/{len(SUBREDDITS)} subs)"
 
-    # 2. Last-resort: Arctic Shift for all subs
+    # Last resort
     for sub in SUBREDDITS:
         try:
             posts = _fetch_arctic_shift(sub)
@@ -198,34 +254,65 @@ def fetch_posts():
         time.sleep(1)
     if combined:
         return combined, "arctic-shift all"
-
     return [], "none"
 
 
+def _post_time(post):
+    if "_created_utc" in post and post["_created_utc"] is not None:
+        try:
+            return float(post["_created_utc"])
+        except Exception:
+            pass
+    dt = _parse_dt(post.get("published", ""))
+    if dt is not None:
+        return dt.timestamp()
+    return None
+
+
+def filter_recent(posts, window=1800):
+    now = time.time()
+    out = []
+    for p in posts:
+        t = _post_time(p)
+        if t is None:
+            # keep unknown-time posts (can't verify) — conservative keep
+            out.append(p)
+            continue
+        if now - t <= window:
+            out.append(p)
+    return out
+
+
+def _strip_json_fences(text):
+    text = text.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text)
+        text = re.sub(r"\s*```$", "", text)
+    return text.strip()
+
+
 GROQ_SYSTEM = (
-    "You are a lead qualifier for Scalefinity, a creative studio (https://scalefinitymedia.com/#work). "
-    "Given a Reddit post, return strict JSON with fields: isHiring (boolean), paysOver100 (boolean), "
-    "gigTitle (string), budget (string), serviceType (string), outreachDM (string). "
-    "Qualify ONLY genuine [HIRING] posts (reject [FOR HIRE] posts from freelancers offering services) "
-    "paying over $100 (or monthly retainers / multi-video packages clearly exceeding $100) for Scalefinity's "
-    "core creative services: (1) Video editing - YouTube long-form, retention-first Reels/Shorts, "
-    "podcast/stream clipping, talking-head, promo/launch videos; (2) UGC creator ads & performance ad creatives; "
-    "(3) Graphic design - YouTube thumbnails, channel branding, social media creatives, ad banners, visual assets. "
-    "If the post does not qualify, set isHiring=false and paysOver100=false. "
-    "For outreachDM, write a short, natural, friendly DM pitching Scalefinity based on what the client asked for, "
-    "highlighting retention-first edits, UGC ad creatives, and 24-hour turnarounds, and include the portfolio link "
-    "https://scalefinitymedia.com/#work. Keep it under 6 sentences."
+    "You are a lead qualifier for Scalefinity (https://scalefinitymedia.com/#work). "
+    "Given a Reddit post, return strict JSON with fields: intent (\"HIRING\" or \"FOR_HIRE\"), "
+    "isHiring (boolean), paysOver100 (boolean), gigTitle (string), budget (string), "
+    "serviceType (string), outreachDM (string). "
+    "Decide intent by reading the full post: is the author a CLIENT looking to hire someone (HIRING) "
+    "or a freelancer/agency offering their own services (FOR_HIRE)? Reject all FOR_HIRE. "
+    "Service match: video editing (YouTube long-form, Reels/Shorts, clipping, talking-head, promo), "
+    "UGC creator ads, thumbnails, graphic/brand/ad design. "
+    "Budget rule: if an explicit dollar/currency budget is stated, pass ONLY if >$100 (or multi-video "
+    "package/retainer totals >$100); reject <=$100. If no budget is stated, PASS and set budget=\"Not specified\". "
+    "If not qualifying, set isHiring=false and paysOver100=false. "
+    "outreachDM: short friendly DM pitching Scalefinity based on the client's ask, highlighting retention-first "
+    "edits, UGC ad creatives, 24-hour turnarounds, portfolio https://scalefinitymedia.com/#work. Under 6 sentences."
 )
 
 
-def groq_filter(post):
+def _groq_one(model, post):
     api_key = _env("GROQ_API_KEY")
-    if not api_key:
-        logger.error("GROQ_API_KEY not set")
-        return None
-    user = json.dumps({"title": post["title"], "link": post["link"], "content": post["content"][:2000]})
+    user = json.dumps({"title": post["title"], "link": post["link"], "content": post["content"][:3000]})
     body = {
-        "model": GROQ_MODEL,
+        "model": model,
         "messages": [
             {"role": "system", "content": GROQ_SYSTEM},
             {"role": "user", "content": user},
@@ -235,20 +322,34 @@ def groq_filter(post):
     req = urllib.request.Request(
         GROQ_URL,
         data=json.dumps(body).encode(),
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-        },
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
         method="POST",
     )
-    try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode())
-            content = data["choices"][0]["message"]["content"]
-            return json.loads(content)
-    except Exception as e:
-        logger.error("Groq call failed: %s", e)
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        data = json.loads(resp.read().decode())
+        content = data["choices"][0]["message"]["content"]
+        return json.loads(_strip_json_fences(content))
+
+
+def groq_filter(post):
+    api_key = _env("GROQ_API_KEY")
+    if not api_key:
+        logger.error("GROQ_API_KEY not set")
         return None
+    for model in GROQ_MODELS:
+        try:
+            return _groq_one(model, post)
+        except urllib.error.HTTPError as e:
+            if e.code in (404, 429):
+                logger.warning("Model %s returned %s, trying fallback", model, e.code)
+                continue
+            logger.error("Groq HTTP error %s: %s", e.code, e)
+            return None
+        except Exception as e:
+            logger.error("Groq call failed (%s): %s", model, e)
+            return None
+    logger.error("All Groq models failed")
+    return None
 
 
 def send_telegram(text):
@@ -275,49 +376,83 @@ def run_scout_once(test=False):
     logger.info("Starting gig scout run (test=%s)", test)
     posts, source = fetch_posts()
     logger.info("Fetched %d posts from %s", len(posts), source)
+
+    # dedup by guid/link
+    unique = []
+    for p in posts:
+        key = p.get("guid") or p.get("link")
+        if not key or _is_seen(key):
+            continue
+        unique.append((key, p))
+    logger.info("Unique new posts: %d", len(unique))
+
+    recent = [(k, p) for (k, p) in unique if True]
+    # filter 30 min
+    recent_keys = []
+    recent_posts = []
+    for key, p in unique:
+        t = _post_time(p)
+        if t is None or time.time() - t <= 1800:
+            recent_keys.append(key)
+            recent_posts.append(p)
+    logger.info("Posts within 30 min: %d", len(recent_posts))
+
     qualified = 0
     sent = 0
     matches = []
-    for post in posts:
-        if _is_seen(post["guid"], post["link"]):
-            continue
+    for key, post in zip(recent_keys, recent_posts):
         if not test:
-            _mark_seen(post["guid"], post["link"])
-        result = groq_filter(post) if _env("GROQ_API_KEY") else None
-        is_match = False
-        if result and result.get("isHiring") and result.get("paysOver100"):
-            is_match = True
-            qualified += 1
-            matches.append(result.get("gigTitle", post["title"]))
-            if not test:
-                dm = result.get("outreachDM", "")
-                msg = (
-                    f"🎯 New [HIRING] Lead (Scalefinity)\n"
-                    f"Service: {result.get('serviceType', 'creative')}\n"
-                    f"Title: {result.get('gigTitle', post['title'])}\n"
-                    f"Budget: {result.get('budget', 'n/a')}\n"
-                    f"Link: {post['link']}\n\n"
-                    f"Draft outreach DM:\n{dm}"
-                )
-                if send_telegram(msg):
-                    sent += 1
+            _mark_seen(key)
+        result = groq_filter(post)
+        if not result:
+            continue
+        intent = (result.get("intent") or "").upper()
+        is_hiring = bool(result.get("isHiring")) and intent == "HIRING"
+        budget = (result.get("budget") or "").strip()
+        no_budget = budget.lower() in ("not specified", "n/a", "none", "", "unknown")
+        pays = bool(result.get("paysOver100"))
+        # conditional budget: pass if no budget stated OR paysOver100
+        if not (is_hiring and (no_budget or pays)):
+            continue
+        if no_budget:
+            result["budget"] = "Not specified"
+        qualified += 1
+        matches.append(result.get("gigTitle", post["title"]))
+        if not test:
+            dm = result.get("outreachDM", "")
+            msg = (
+                f"🎯 New [HIRING] Lead (Scalefinity)\n"
+                f"Service: {result.get('serviceType', 'creative')}\n"
+                f"Title: {result.get('gigTitle', post['title'])}\n"
+                f"Budget: {result.get('budget', 'n/a')}\n"
+                f"Link: {post['link']}\n\n"
+                f"Draft outreach DM:\n{dm}"
+            )
+            if send_telegram(msg):
+                sent += 1
+
     if test:
         summary = (
             f"✅ Scalefinity Gig Scout test run\n"
             f"Source: {source}\n"
             f"Posts fetched: {len(posts)}\n"
-            f"Qualified >$100 [HIRING] leads: {qualified}\n"
+            f"Unique new: {len(unique)}\n"
+            f"Within 30 min: {len(recent_posts)}\n"
+            f"Qualified HIRING leads: {qualified}\n"
             f"Matches: {', '.join(matches) if matches else 'none'}"
         )
         tg_ok = send_telegram(summary)
         return {"ok": True, "status": "ok", "test": True, "source": source,
-                "fetched": len(posts), "qualified": qualified, "telegram_sent": tg_ok}
+                "fetched": len(posts), "unique": len(unique),
+                "recent": len(recent_posts), "qualified": qualified,
+                "telegram_sent": tg_ok}
     logger.info("Scout run done: qualified=%d sent=%d", qualified, sent)
     return {"ok": True, "status": "ok", "source": source, "fetched": len(posts),
+            "unique": len(unique), "recent": len(recent_posts),
             "qualified": qualified, "sent": sent}
 
 
-def start_background_loop(interval_minutes=60):
+def start_background_loop(interval_minutes=30):
     def loop():
         time.sleep(5)
         while True:
