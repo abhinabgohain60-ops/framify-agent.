@@ -14,8 +14,21 @@ logger = logging.getLogger("gig_scout")
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
 GROQ_MODEL = "llama-3.3-70b-versatile"
 
-REDDIT_UA = "web:syncify-gig-scout:v1.0 (by /u/syncify_scout)"
+REDDIT_UA = "web:scalefinity-gig-scout:v1.0 (by /u/scalefinity_scout)"
 REDDIT_ACCEPT = "application/rss+xml, application/xml;q=0.9, text/xml;q=0.8"
+
+SUBREDDITS = [
+    "YouTubeEditorsForHire",
+    "VideoEditingJobs",
+    "HireAnEditor",
+    "FindVideoEditors",
+    "CreatorServices",
+    "forhire",
+    "freelance_forhire",
+    "DesignJobs",
+    "GraphicDesignJobs",
+    "HungryArtists",
+]
 
 _seen_cache = set()
 _seen_lock = threading.Lock()
@@ -121,9 +134,9 @@ def _parse_rss(xml_text):
     return posts
 
 
-def _fetch_arctic_shift():
+def _fetch_arctic_shift(sub):
     posts = []
-    url = "https://arctic-shift.photon-reddit.com/api/posts/search?subreddit=YouTubeEditorsForHire&limit=25&sort=desc"
+    url = f"https://arctic-shift.photon-reddit.com/api/posts/search?subreddit={sub}&limit=25&sort=desc"
     status, body = _http_get(url, accept="application/json")
     data = json.loads(body)
     items = data.get("data", []) if isinstance(data, dict) else (data if isinstance(data, list) else [])
@@ -138,47 +151,71 @@ def _fetch_arctic_shift():
 
 
 def fetch_posts():
-    """Try sources in order; return (posts, source)."""
-    # 1. old.reddit.com combined RSS
-    try:
-        url = "https://old.reddit.com/r/YouTubeEditorsForHire+VideoEditingJobs+CreatorServices+forhire+freelance_forhire/new/.rss?limit=25"
-        status, body = _http_get(url, accept=REDDIT_ACCEPT)
-        if status == 200:
-            posts = _parse_rss(body)
-            if posts:
-                return posts, "old.reddit combined"
-    except urllib.error.HTTPError as e:
-        logger.warning("old.reddit combined failed: %s", e.code)
-    except Exception as e:
-        logger.warning("old.reddit combined error: %s", e)
-
-    # 2. individual subreddits with 2s delay
-    subs = ["YouTubeEditorsForHire", "VideoEditingJobs"]
+    """Staggered per-subreddit fetch with Arctic Shift fallback. Returns (posts, source)."""
     combined = []
-    for i, sub in enumerate(subs):
-        try:
-            url = f"https://www.reddit.com/r/{sub}/new/.rss?limit=15"
-            status, body = _http_get(url, accept=REDDIT_ACCEPT)
-            if status == 200:
-                combined.extend(_parse_rss(body))
-        except urllib.error.HTTPError as e:
-            logger.warning("subreddit %s failed: %s", sub, e.code)
-        except Exception as e:
-            logger.warning("subreddit %s error: %s", sub, e)
-        if i < len(subs) - 1:
+    source_label = "individual subreddits"
+    # 1. Try old.reddit.com individual RSS for each subreddit (staggered 2s)
+    ok_count = 0
+    for i, sub in enumerate(SUBREDDITS):
+        fetched = False
+        for host in ("old.reddit.com", "www.reddit.com"):
+            try:
+                url = f"https://{host}/r/{sub}/new/.rss?limit=15"
+                status, body = _http_get(url, accept=REDDIT_ACCEPT)
+                if status == 200:
+                    parsed = _parse_rss(body)
+                    if parsed:
+                        combined.extend(parsed)
+                        ok_count += 1
+                        fetched = True
+                        break
+            except urllib.error.HTTPError as e:
+                logger.warning("%s %s failed: %s", host, sub, e.code)
+            except Exception as e:
+                logger.warning("%s %s error: %s", host, sub, e)
+        if not fetched:
+            # Arctic Shift fallback for this subreddit
+            try:
+                posts = _fetch_arctic_shift(sub)
+                if posts:
+                    combined.extend(posts)
+                    ok_count += 1
+            except Exception as e:
+                logger.warning("arctic-shift %s failed: %s", sub, e)
+        if i < len(SUBREDDITS) - 1:
             time.sleep(2)
     if combined:
-        return combined, "individual subreddits"
+        return combined, f"staggered rss+arctic ({ok_count}/{len(SUBREDDITS)} subs)"
 
-    # 3. Arctic Shift JSON fallback
-    try:
-        posts = _fetch_arctic_shift()
-        if posts:
-            return posts, "arctic-shift"
-    except Exception as e:
-        logger.warning("arctic-shift failed: %s", e)
+    # 2. Last-resort: Arctic Shift for all subs
+    for sub in SUBREDDITS:
+        try:
+            posts = _fetch_arctic_shift(sub)
+            if posts:
+                combined.extend(posts)
+        except Exception as e:
+            logger.warning("arctic-shift %s failed: %s", sub, e)
+        time.sleep(1)
+    if combined:
+        return combined, "arctic-shift all"
 
     return [], "none"
+
+
+GROQ_SYSTEM = (
+    "You are a lead qualifier for Scalefinity, a creative studio (https://scalefinitymedia.com/#work). "
+    "Given a Reddit post, return strict JSON with fields: isHiring (boolean), paysOver100 (boolean), "
+    "gigTitle (string), budget (string), serviceType (string), outreachDM (string). "
+    "Qualify ONLY genuine [HIRING] posts (reject [FOR HIRE] posts from freelancers offering services) "
+    "paying over $100 (or monthly retainers / multi-video packages clearly exceeding $100) for Scalefinity's "
+    "core creative services: (1) Video editing - YouTube long-form, retention-first Reels/Shorts, "
+    "podcast/stream clipping, talking-head, promo/launch videos; (2) UGC creator ads & performance ad creatives; "
+    "(3) Graphic design - YouTube thumbnails, channel branding, social media creatives, ad banners, visual assets. "
+    "If the post does not qualify, set isHiring=false and paysOver100=false. "
+    "For outreachDM, write a short, natural, friendly DM pitching Scalefinity based on what the client asked for, "
+    "highlighting retention-first edits, UGC ad creatives, and 24-hour turnarounds, and include the portfolio link "
+    "https://scalefinitymedia.com/#work. Keep it under 6 sentences."
+)
 
 
 def groq_filter(post):
@@ -186,17 +223,11 @@ def groq_filter(post):
     if not api_key:
         logger.error("GROQ_API_KEY not set")
         return None
-    system = (
-        "You are a lead qualifier. Given a Reddit post, return strict JSON with fields: "
-        "isHiring (boolean), paysOver100 (boolean), gigTitle (string), budget (string), "
-        "outreachDM (string, short Syncify outreach DM). Only genuine [HIRING] video editing "
-        "gigs paying over $100 qualify. If not qualifying, set isHiring=false."
-    )
     user = json.dumps({"title": post["title"], "link": post["link"], "content": post["content"][:2000]})
     body = {
         "model": GROQ_MODEL,
         "messages": [
-            {"role": "system", "content": system},
+            {"role": "system", "content": GROQ_SYSTEM},
             {"role": "user", "content": user},
         ],
         "response_format": {"type": "json_object"},
@@ -261,7 +292,8 @@ def run_scout_once(test=False):
             if not test:
                 dm = result.get("outreachDM", "")
                 msg = (
-                    f"🎯 New [HIRING] Video Editing Gig (>$100)\n"
+                    f"🎯 New [HIRING] Lead (Scalefinity)\n"
+                    f"Service: {result.get('serviceType', 'creative')}\n"
                     f"Title: {result.get('gigTitle', post['title'])}\n"
                     f"Budget: {result.get('budget', 'n/a')}\n"
                     f"Link: {post['link']}\n\n"
@@ -269,14 +301,12 @@ def run_scout_once(test=False):
                 )
                 if send_telegram(msg):
                     sent += 1
-        if test and is_match:
-            pass
     if test:
         summary = (
-            f"✅ Syncify Gig Scout test run\n"
+            f"✅ Scalefinity Gig Scout test run\n"
             f"Source: {source}\n"
             f"Posts fetched: {len(posts)}\n"
-            f"Qualified >$100 [HIRING] gigs: {qualified}\n"
+            f"Qualified >$100 [HIRING] leads: {qualified}\n"
             f"Matches: {', '.join(matches) if matches else 'none'}"
         )
         tg_ok = send_telegram(summary)
