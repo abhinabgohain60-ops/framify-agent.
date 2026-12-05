@@ -454,18 +454,33 @@ def run_scout_once(test=False):
                 result["budget"] = "Not specified"
             qualified += 1
             matches.append(result.get("gigTitle", post["title"]))
-            if not test:
-                dm = result.get("outreachDM", "")
-                msg = (
-                    f"🎯 New [HIRING] Lead (Scalefinity)\n"
-                    f"Service: {result.get('serviceType', 'creative')}\n"
-                    f"Title: {result.get('gigTitle', post['title'])}\n"
-                    f"Budget: {result.get('budget', 'n/a')}\n"
-                    f"Link: {post['link']}\n\n"
-                    f"Draft outreach DM:\n{dm}"
-                )
-                if send_telegram(msg):
-                    sent += 1
+
+            # Build clean lead message for BOTH test and normal runs
+            budget_str = result.get('budget', 'Not specified')
+            subreddit = post.get('subreddit', 'unknown')
+            title = post.get('title', '')
+            link = post.get('link', '')
+            content = post.get('content', '')
+
+            # Clean up content - remove HTML tags, truncate at 3500 chars
+            clean_content = re.sub(r"<[^>]+>", " ", content).strip()
+            if len(clean_content) > 3500:
+                clean_content = clean_content[:3500].rstrip() + "..."
+
+            # Ensure link is a full Reddit URL
+            if link and not link.startswith("http"):
+                link = "https://www.reddit.com" + link
+
+            msg = (
+                f"🎯 New [HIRING] Lead (Scalefinity)\n"
+                f"Subreddit: r/{subreddit} | Budget: {budget_str}\n\n"
+                f"Title: {title}\n\n"
+                f"Post:\n{clean_content}\n\n"
+                f"Link: {link}"
+            )
+
+            if send_telegram(msg):
+                sent += 1
         debug_recent.append({
             "subreddit": post.get("subreddit", ""),
             "title": post.get("title", "")[:120],
