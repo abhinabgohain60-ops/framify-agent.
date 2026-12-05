@@ -222,6 +222,8 @@ def fetch_posts():
                 if status == 200:
                     parsed = _parse_rss(body)
                     if parsed:
+                        for pp in parsed:
+                            pp["subreddit"] = sub
                         combined.extend(parsed)
                         ok_count += 1
                         fetched = True
@@ -234,6 +236,8 @@ def fetch_posts():
             try:
                 posts = _fetch_arctic_shift(sub)
                 if posts:
+                    for pp in posts:
+                        pp["subreddit"] = sub
                     combined.extend(posts)
                     ok_count += 1
             except Exception as e:
@@ -294,12 +298,12 @@ def _strip_json_fences(text):
 GROQ_SYSTEM = (
     "You are a lead qualifier for Scalefinity (https://scalefinitymedia.com/#work). "
     "Given a Reddit post, return strict JSON with fields: intent (\"HIRING\" or \"FOR_HIRE\"), "
-    "isHiring (boolean), paysOver100 (boolean), gigTitle (string), budget (string), "
+    "serviceMatch (boolean), isHiring (boolean), paysOver100 (boolean), gigTitle (string), budget (string), "
     "serviceType (string), outreachDM (string). "
     "Decide intent by reading the full post: is the author a CLIENT looking to hire someone (HIRING) "
     "or a freelancer/agency offering their own services (FOR_HIRE)? Reject all FOR_HIRE. "
-    "Service match: video editing (YouTube long-form, Reels/Shorts, clipping, talking-head, promo), "
-    "UGC creator ads, thumbnails, graphic/brand/ad design. "
+    "serviceMatch: true if the client's need matches Scalefinity services — video editing (YouTube long-form, "
+    "Reels/Shorts, clipping, talking-head, promo), UGC creator ads, thumbnails, graphic/brand/ad design. "
     "Budget rule: if an explicit dollar/currency budget is stated, pass ONLY if >$100 (or multi-video "
     "package/retainer totals >$100); reject <=$100. If no budget is stated, PASS and set budget=\"Not specified\". "
     "If not qualifying, set isHiring=false and paysOver100=false. "
@@ -386,50 +390,75 @@ def run_scout_once(test=False):
         unique.append((key, p))
     logger.info("Unique new posts: %d", len(unique))
 
-    recent = [(k, p) for (k, p) in unique if True]
-    # filter 30 min
+    # test=true uses 2h window for inspection; normal uses 30 min
+    window = 7200 if test else 1800
     recent_keys = []
     recent_posts = []
     for key, p in unique:
         t = _post_time(p)
-        if t is None or time.time() - t <= 1800:
+        if t is None or time.time() - t <= window:
             recent_keys.append(key)
             recent_posts.append(p)
-    logger.info("Posts within 30 min: %d", len(recent_posts))
+    logger.info("Posts within window: %d", len(recent_posts))
 
     qualified = 0
     sent = 0
     matches = []
+    debug_recent = []
     for key, post in zip(recent_keys, recent_posts):
         if not test:
             _mark_seen(key)
         result = groq_filter(post)
         if not result:
+            debug_recent.append({
+                "subreddit": post.get("subreddit", ""),
+                "title": post.get("title", "")[:120],
+                "intent": "ERROR",
+                "serviceMatch": False,
+                "budget": "n/a",
+                "reason": "groq call failed",
+            })
             continue
         intent = (result.get("intent") or "").upper()
         is_hiring = bool(result.get("isHiring")) and intent == "HIRING"
+        service_match = bool(result.get("serviceMatch"))
         budget = (result.get("budget") or "").strip()
         no_budget = budget.lower() in ("not specified", "n/a", "none", "", "unknown")
         pays = bool(result.get("paysOver100"))
-        # conditional budget: pass if no budget stated OR paysOver100
-        if not (is_hiring and (no_budget or pays)):
-            continue
-        if no_budget:
-            result["budget"] = "Not specified"
-        qualified += 1
-        matches.append(result.get("gigTitle", post["title"]))
-        if not test:
-            dm = result.get("outreachDM", "")
-            msg = (
-                f"🎯 New [HIRING] Lead (Scalefinity)\n"
-                f"Service: {result.get('serviceType', 'creative')}\n"
-                f"Title: {result.get('gigTitle', post['title'])}\n"
-                f"Budget: {result.get('budget', 'n/a')}\n"
-                f"Link: {post['link']}\n\n"
-                f"Draft outreach DM:\n{dm}"
-            )
-            if send_telegram(msg):
-                sent += 1
+        # determine reason
+        if not is_hiring:
+            reason = "rejected: not HIRING (FOR_HIRE or unclear)"
+        elif not service_match:
+            reason = "rejected: service not a Scalefinity match"
+        elif not (no_budget or pays):
+            reason = f"rejected: budget <=$100 ({budget})"
+        else:
+            reason = "PASS"
+        if is_hiring and service_match and (no_budget or pays):
+            if no_budget:
+                result["budget"] = "Not specified"
+            qualified += 1
+            matches.append(result.get("gigTitle", post["title"]))
+            if not test:
+                dm = result.get("outreachDM", "")
+                msg = (
+                    f"🎯 New [HIRING] Lead (Scalefinity)\n"
+                    f"Service: {result.get('serviceType', 'creative')}\n"
+                    f"Title: {result.get('gigTitle', post['title'])}\n"
+                    f"Budget: {result.get('budget', 'n/a')}\n"
+                    f"Link: {post['link']}\n\n"
+                    f"Draft outreach DM:\n{dm}"
+                )
+                if send_telegram(msg):
+                    sent += 1
+        debug_recent.append({
+            "subreddit": post.get("subreddit", ""),
+            "title": post.get("title", "")[:120],
+            "intent": intent or "UNKNOWN",
+            "serviceMatch": service_match,
+            "budget": budget if budget else "Not specified",
+            "reason": reason,
+        })
 
     if test:
         summary = (
@@ -437,7 +466,7 @@ def run_scout_once(test=False):
             f"Source: {source}\n"
             f"Posts fetched: {len(posts)}\n"
             f"Unique new: {len(unique)}\n"
-            f"Within 30 min: {len(recent_posts)}\n"
+            f"Within window ({window}s): {len(recent_posts)}\n"
             f"Qualified HIRING leads: {qualified}\n"
             f"Matches: {', '.join(matches) if matches else 'none'}"
         )
@@ -445,6 +474,7 @@ def run_scout_once(test=False):
         return {"ok": True, "status": "ok", "test": True, "source": source,
                 "fetched": len(posts), "unique": len(unique),
                 "recent": len(recent_posts), "qualified": qualified,
+                "debug_recent": debug_recent,
                 "telegram_sent": tg_ok}
     logger.info("Scout run done: qualified=%d sent=%d", qualified, sent)
     return {"ok": True, "status": "ok", "source": source, "fetched": len(posts),
