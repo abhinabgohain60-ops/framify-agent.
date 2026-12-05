@@ -13,6 +13,7 @@ from xml.etree import ElementTree as ET
 logger = logging.getLogger("gig_scout")
 
 GROQ_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_LAST_ERROR = ""
 GROQ_MODELS = [
     "openai/gpt-oss-120b",
     "qwen/qwen3-32b",
@@ -336,22 +337,34 @@ def _groq_one(model, post):
 
 
 def groq_filter(post):
+    global GROQ_LAST_ERROR
     api_key = _env("GROQ_API_KEY")
     if not api_key:
+        GROQ_LAST_ERROR = "GROQ_API_KEY not set"
         logger.error("GROQ_API_KEY not set")
         return None
     for model in GROQ_MODELS:
         try:
             return _groq_one(model, post)
         except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", errors="replace")[:300]
+            except Exception:
+                pass
             if e.code in (404, 429):
+                GROQ_LAST_ERROR = f"{model} {e.code}: {body}"
                 logger.warning("Model %s returned %s, trying fallback", model, e.code)
                 continue
-            logger.error("Groq HTTP error %s: %s", e.code, e)
+            GROQ_LAST_ERROR = f"{model} HTTP {e.code}: {body}"
+            logger.error("Groq HTTP error %s: %s %s", e.code, e, body)
             return None
         except Exception as e:
-            logger.error("Groq call failed (%s): %s", model, e)
+            import traceback
+            GROQ_LAST_ERROR = f"{model} {type(e).__name__}: {e}"
+            logger.error("Groq call failed (%s): %r\n%s", model, e, traceback.format_exc())
             return None
+    GROQ_LAST_ERROR = f"all models failed ({GROQ_MODELS})"
     logger.error("All Groq models failed")
     return None
 
@@ -416,7 +429,7 @@ def run_scout_once(test=False):
                 "intent": "ERROR",
                 "serviceMatch": False,
                 "budget": "n/a",
-                "reason": "groq call failed",
+                "reason": f"groq call failed: {GROQ_LAST_ERROR}",
             })
             continue
         intent = (result.get("intent") or "").upper()
