@@ -3525,6 +3525,12 @@ async def generate_reasoning_response(user_message: str) -> str:
         last_error = f"{last_error}; external fallback: {ext_err}"
         return f"All verified cascade models and external fallback failed. Details:\n{last_error}"
 
+try:
+    import gig_scout
+except Exception as _e:
+    gig_scout = None
+    logger.warning(f"gig_scout import failed: {_e}")
+
 api = FastAPI(title="Chintu — autonomous software & automation agent")
 
 @api.get("/")
@@ -3555,6 +3561,12 @@ def health_check():
         },
         "timestamp": datetime.utcnow().isoformat()
     }
+
+@api.get("/scout")
+async def scout_now():
+    if gig_scout is None:
+        return {"status": "error", "error": "gig_scout module unavailable"}
+    return await gig_scout.run_once()
 
 @api.post("/render-webhook")
 async def render_webhook_listener(request: Request, bg_tasks: BackgroundTasks):
@@ -3858,6 +3870,12 @@ async def startup_event():
             f"[Compute Boundary] heavy media imports must not run on Render: {BRAIN_BOUNDARY_VIOLATIONS}"
         )
     discover_available_models()
+    if gig_scout is not None:
+        try:
+            asyncio.create_task(gig_scout.gig_scout_loop())
+            logger.info("[GigScout] background loop scheduled (60min)")
+        except Exception as _e:
+            logger.warning(f"[GigScout] failed to schedule: {_e}")
     if TELEGRAM_BOT_TOKEN:
         try:
             telegram_app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
