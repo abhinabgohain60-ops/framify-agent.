@@ -327,7 +327,8 @@ def _groq_one(model, post):
     req = urllib.request.Request(
         GROQ_URL,
         data=json.dumps(body).encode(),
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json",
+                "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"},
         method="POST",
     )
     with urllib.request.urlopen(req, timeout=30) as resp:
